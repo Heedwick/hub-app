@@ -44,6 +44,8 @@ EVENT_DOMAINS = {
     "light", "switch", "climate", "cover", "fan", "valve", "water_heater", "humidifier",
     "input_boolean", "lock", "alarm_control_panel", "binary_sensor", "vacuum", "siren",
 }
+# Служебные подключения самого Home Assistant: шум и лишние сведения о сети (например, внешний адрес роутера).
+SKIP_PLATFORMS = {"upnp", "sun", "backup", "hassio", "systemmonitor", "version", "uptime", "speedtestdotnet"}
 NOISY_CLASSES = {"motion", "occupancy", "presence", "moving", "sound", "vibration"}
 DROP_ATTRIBUTES = {"friendly_name", "icon", "entity_picture", "entity_picture_local", "access_token"}
 MAX_ATTRIBUTES_BYTES = 2000
@@ -113,7 +115,7 @@ def load_config() -> Config:
         ha_url=os.environ.get("HA_URL") or (
             "ws://supervisor/core/websocket" if supervisor_token else "ws://homeassistant.local:8123/api/websocket"),
         ha_token=ha_token,
-        install_type=os.environ.get("HEEDWICK_INSTALL_TYPE", "addon" if supervisor_token else "container"),
+        install_type=os.environ.get("HEEDWICK_INSTALL_TYPE", "haos" if supervisor_token else "container"),
     )
 
 
@@ -136,6 +138,8 @@ class Gateway:
         self.cloud = Cloud(config.cloud_url, config.hub_key)
         self.ha: HomeAssistant | None = None
         self.policy_never: list[str] = []
+        self.policy_exclude: list[str] = []         # что этот дом в облако не отдаёт совсем
+        self.ignored: set[str] = set()              # сущности, намеренно оставленные на хабе
         self.known: dict[str, dict] = {}            # сущности, которые ушли в облако: класс и т. п.
         self.events: deque[dict] = deque(maxlen=BUFFER_SIZE)
         self.states: dict[str, dict] = {}           # последнее неотправленное состояние по сущности
@@ -191,6 +195,7 @@ class Gateway:
         reply = await self.cloud.hello(__version__, self.ha.version, self.config.install_type)
         allowed = (reply.get("policy") or {}).get("allowed") or {}
         self.policy_never = [str(p) for p in allowed.get("never", [])]
+        self.policy_exclude = [str(p) for p in allowed.get("exclude", [])]
         log.info("Облако на связи, хаб %s, список разрешённого v%s",
                  reply.get("hub_id"), (reply.get("policy") or {}).get("version"))
 
@@ -223,13 +228,17 @@ class Gateway:
         area = {a["area_id"]: a for a in areas}
         floor = {f["floor_id"]: f for f in floors}
 
-        items, known = [], {}
+        items, known, ignored = [], {}, set()
         for state in states:
             entity_id = state["entity_id"]
             domain = entity_id.split(".", 1)[0]
             if domain not in SYNC_DOMAINS:
                 continue
             entry = reg.get(entity_id, {})
+            if entry.get("platform") in SKIP_PLATFORMS or any(
+                    fnmatch.fnmatch(entity_id, pattern) for pattern in self.policy_exclude):
+                ignored.add(entity_id)
+                continue
             device = dev.get(entry.get("device_id") or "", {})
             area_id = entry.get("area_id") or device.get("area_id")
             room = area.get(area_id or "", {})
@@ -271,7 +280,9 @@ class Gateway:
             reply = await self.cloud.put_entities(items[start:start + 500])
             added += int(reply.get("added", 0))
         self.known = known
-        log.info("Сверка: %d сущностей, новых %d, комнат %d", len(items), added, len(area))
+        self.ignored = ignored
+        log.info("Сверка: %d сущностей, новых %d, комнат %d, оставлено на хабе %d",
+                 len(items), added, len(area), len(ignored))
         if added and self.first_sync_done:
             self.queue_event({"kind": "entities_added", "payload": {"count": added}, "occurred_at": utc()})
         self.first_sync_done = True
@@ -286,7 +297,7 @@ class Gateway:
             return
         info = self.known.get(entity_id)
         if info is None:
-            if entity_id.split(".", 1)[0] in SYNC_DOMAINS:
+            if entity_id not in self.ignored and entity_id.split(".", 1)[0] in SYNC_DOMAINS:
                 self.resync_requested.set()  # появилась новая сущность
             return
         attributes = clean_attributes(new.get("attributes", {}))
