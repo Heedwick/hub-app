@@ -18,7 +18,7 @@ import secrets
 import time
 from collections import deque
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from . import __version__
 from .cloud import Cloud, CloudError, CloudUnauthorized
@@ -56,6 +56,8 @@ EVENT_INTERVAL = 5.0         # событие одной сущности не �
 NOISY_EVENT_INTERVAL = 60.0  # движение и присутствие — не чаще раза в минуту
 BUFFER_SIZE = 5000
 RESYNC_EVERY = 6 * 3600
+STATS_EVERY = 600           # почасовые сводки забираем раз в десять минут
+STATS_BACKFILL_HOURS = 48   # при старте досылаем двое суток
 POLICY_EVERY = 300          # правила хаба перечитываются каждые пять минут
 
 LIGHT_PARAMS = {"brightness_pct", "color_temp_kelvin", "rgb_color"}
@@ -157,7 +159,8 @@ class Gateway:
         log.info("Шлюз Heedwick %s. Код привязки хаба: %s", __version__, pairing_code(self.config.hub_key))
         await self.cloud.open()
         try:
-            await asyncio.gather(self.ha_loop(), self.flush_loop(), self.command_loop(), self.policy_loop())
+            await asyncio.gather(self.ha_loop(), self.flush_loop(), self.command_loop(), self.policy_loop(),
+                                 self.stats_loop())
         finally:
             await self.cloud.close()
 
@@ -201,6 +204,51 @@ class Gateway:
         self.policy_exclude = [str(p) for p in allowed.get("exclude", [])]
         log.info("Облако на связи, хаб %s, список разрешённого v%s",
                  reply.get("hub_id"), (reply.get("policy") or {}).get("version"))
+
+    async def stats_loop(self) -> None:
+        """Сырые показания остаются на хабе. В облако уходят готовые часовые сводки из статистики Home Assistant."""
+        cursor = datetime.now(timezone.utc) - timedelta(hours=STATS_BACKFILL_HOURS)
+        await asyncio.sleep(20)  # даём пройти первой сверке
+        while True:
+            try:
+                cursor = await self.send_stats(cursor)
+            except (HAError, CloudError, OSError, asyncio.TimeoutError) as error:
+                log.warning("Сводки не отправлены: %s", error)
+            await asyncio.sleep(STATS_EVERY)
+
+    async def send_stats(self, cursor: datetime) -> datetime:
+        if not self.ha or not self.known:
+            return cursor
+        listed = await self.ha.call("recorder/list_statistic_ids")
+        ids = [item["statistic_id"] for item in listed if item["statistic_id"] in self.known]
+        if not ids:
+            return cursor
+        now = datetime.now(timezone.utc)
+        start = cursor.replace(minute=0, second=0, microsecond=0)
+        result = await self.ha.call(
+            "recorder/statistics_during_period", timeout=60,
+            start_time=start.isoformat(), end_time=now.isoformat(),
+            statistic_ids=ids, period="hour", types=["mean", "min", "max", "change", "state"],
+        )
+        rows, latest = [], cursor
+        for entity_id, points in (result or {}).items():
+            for point in points:
+                raw = point["start"]
+                begin = (datetime.fromtimestamp(raw / 1000, timezone.utc) if isinstance(raw, (int, float))
+                         else datetime.fromisoformat(str(raw).replace("Z", "+00:00")))
+                if begin + timedelta(hours=1) > now:
+                    continue  # час ещё не закончился
+                rows.append({
+                    "ha_entity_id": entity_id, "start": begin.isoformat(),
+                    "mean": point.get("mean"), "min": point.get("min"), "max": point.get("max"),
+                    "change": point.get("change"), "state": point.get("state"),
+                })
+                latest = max(latest, begin)
+        for index in range(0, len(rows), 500):
+            await self.cloud.post_stats(rows[index:index + 500])
+        if rows:
+            log.info("Сводки: отправлено %d часовых значений по %d показателям", len(rows), len(ids))
+        return latest  # последний отправленный час при следующем заходе перешлём ещё раз, это безвредно
 
     async def policy_loop(self) -> None:
         """Правила меняет инженер в облаке. Без этого цикла хаб жил бы по старым до переподключения."""

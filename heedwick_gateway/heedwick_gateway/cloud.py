@@ -55,6 +55,9 @@ class Cloud:
     async def post_states(self, states: list[dict]) -> dict:
         return await self._request("POST", "/states", {"states": states})
 
+    async def post_stats(self, stats: list[dict]) -> dict:
+        return await self._request("POST", "/stats", {"stats": stats}, timeout=60)
+
     async def get_commands(self, wait: int = 20) -> list[dict]:
         data = await self._request("GET", f"/commands?wait={wait}", timeout=wait + 20)
         return data.get("commands", [])
