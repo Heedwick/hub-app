@@ -56,6 +56,7 @@ EVENT_INTERVAL = 5.0         # событие одной сущности не �
 NOISY_EVENT_INTERVAL = 60.0  # движение и присутствие — не чаще раза в минуту
 BUFFER_SIZE = 5000
 RESYNC_EVERY = 6 * 3600
+POLICY_EVERY = 300          # правила хаба перечитываются каждые пять минут
 
 LIGHT_PARAMS = {"brightness_pct", "color_temp_kelvin", "rgb_color"}
 
@@ -156,7 +157,7 @@ class Gateway:
         log.info("Шлюз Heedwick %s. Код привязки хаба: %s", __version__, pairing_code(self.config.hub_key))
         await self.cloud.open()
         try:
-            await asyncio.gather(self.ha_loop(), self.flush_loop(), self.command_loop())
+            await asyncio.gather(self.ha_loop(), self.flush_loop(), self.command_loop(), self.policy_loop())
         finally:
             await self.cloud.close()
 
@@ -200,6 +201,20 @@ class Gateway:
         self.policy_exclude = [str(p) for p in allowed.get("exclude", [])]
         log.info("Облако на связи, хаб %s, список разрешённого v%s",
                  reply.get("hub_id"), (reply.get("policy") or {}).get("version"))
+
+    async def policy_loop(self) -> None:
+        """Правила меняет инженер в облаке. Без этого цикла хаб жил бы по старым до переподключения."""
+        while True:
+            await asyncio.sleep(POLICY_EVERY)
+            if not self.ha or self.ha.version == "unknown":
+                continue
+            before = (self.policy_never, self.policy_exclude)
+            try:
+                await self.say_hello()
+            except (CloudError, OSError, asyncio.TimeoutError):
+                continue
+            if before[1] != self.policy_exclude:
+                self.resync_requested.set()  # изменилось, что отдаём: пересверяем список
 
     async def resync_loop(self) -> None:
         while True:

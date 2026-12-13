@@ -1,6 +1,6 @@
 # Приложение Home Assistant (раньше «дополнение»). Папка gateway целиком и есть приложение.
 name: Heedwick
-version: "0.3.2"
+version: "0.3.3"
 slug: heedwick_gateway
 description: Связь дома с сервисом Heedwick. Только исходящие соединения, на роутере ничего не открывается.
 url: https://heedwick.com

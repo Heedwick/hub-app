@@ -1,3 +1,3 @@
 """Шлюз Heedwick: связывает Home Assistant на хабе с облаком. Протокол: gateway/PROTOCOL.md."""
 
-__version__ = "0.3.2"
+__version__ = "0.3.3"
