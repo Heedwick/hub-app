@@ -44,8 +44,10 @@ EVENT_DOMAINS = {
     "light", "switch", "climate", "cover", "fan", "valve", "water_heater", "humidifier",
     "input_boolean", "lock", "alarm_control_panel", "binary_sensor", "vacuum", "siren",
 }
-# Служебные подключения самого Home Assistant: шум и лишние сведения о сети (например, внешний адрес роутера).
-SKIP_PLATFORMS = {"upnp", "sun", "backup", "hassio", "systemmonitor", "version", "uptime", "speedtestdotnet"}
+# Чистый шум без пользы для дома. Всё остальное отдаём: что оставить на хабе, решает список exclude в правилах хаба.
+SKIP_PLATFORMS = {"sun"}
+# Сведения о сети, которым в облаке делать нечего, даже если правила хаба о них молчат.
+ALWAYS_EXCLUDE = ["sensor.*external_ip*", "sensor.*_ip_address", "sensor.*public_ip*"]
 NOISY_CLASSES = {"motion", "occupancy", "presence", "moving", "sound", "vibration"}
 DROP_ATTRIBUTES = {"friendly_name", "icon", "entity_picture", "entity_picture_local", "access_token"}
 MAX_ATTRIBUTES_BYTES = 2000
@@ -236,7 +238,7 @@ class Gateway:
                 continue
             entry = reg.get(entity_id, {})
             if entry.get("platform") in SKIP_PLATFORMS or any(
-                    fnmatch.fnmatch(entity_id, pattern) for pattern in self.policy_exclude):
+                    fnmatch.fnmatch(entity_id, pattern) for pattern in ALWAYS_EXCLUDE + self.policy_exclude):
                 ignored.add(entity_id)
                 continue
             device = dev.get(entry.get("device_id") or "", {})
